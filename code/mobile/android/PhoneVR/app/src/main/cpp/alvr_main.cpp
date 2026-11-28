@@ -834,7 +834,12 @@ extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *) {
 }
 
 extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_initializeNative(
-    JNIEnv *env, jobject obj, jint screenWidth, jint screenHeight, jfloat refreshRate,jboolean enableARCore) {
+    JNIEnv *env,
+    jobject obj,
+    jint screenWidth,
+    jint screenHeight,
+    jfloatArray refreshRates,
+    jboolean enableARCore) {
     CTX.javaContext = env->NewGlobalRef(obj);
     info("initializeNative: enableARCore=%d", (int) enableARCore);
 
@@ -846,8 +851,18 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_initia
 
     alvr_initialize_android_context((void *) CTX.javaVm, (void *) CTX.javaContext);
 
-    static float refreshRatesBuffer[1];
-    refreshRatesBuffer[0] = refreshRate;
+    constexpr jsize MAX_REFRESH_RATES = 16;
+    static float refreshRatesBuffer[MAX_REFRESH_RATES];
+    jsize rateCount = refreshRates ? env->GetArrayLength(refreshRates) : 0;
+    if (rateCount > MAX_REFRESH_RATES) {
+        rateCount = MAX_REFRESH_RATES;
+    }
+    if (rateCount > 0) {
+        env->GetFloatArrayRegion(refreshRates, 0, rateCount, refreshRatesBuffer);
+    } else {
+        refreshRatesBuffer[0] = 60.0f;
+        rateCount = 1;
+    }
 
     AlvrClientCapabilities caps = {};
     caps.default_view_width = viewWidth;
@@ -855,7 +870,7 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_initia
     caps.max_view_width = viewWidth;
     caps.max_view_height = viewHeight;
     caps.refresh_rates = refreshRatesBuffer;
-    caps.refresh_rates_count = 1;
+    caps.refresh_rates_count = (uint64_t) rateCount;
     caps.foveated_encoding = false;
     caps.encoder_high_profile = true;
     caps.encoder_10_bits = false;

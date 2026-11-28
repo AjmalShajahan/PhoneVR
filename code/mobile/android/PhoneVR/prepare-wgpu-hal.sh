@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="25.0.2"
+VERSION="29.0.1"
 DIR="wgpu-hal-${VERSION}"
 PATCH="patches/wgpu-hal-${VERSION}-share-egl-context.patch"
 CARGO_TOML="ALVR/Cargo.toml"

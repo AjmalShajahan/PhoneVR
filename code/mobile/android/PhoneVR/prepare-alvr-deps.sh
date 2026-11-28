@@ -17,7 +17,7 @@ bash ./prepare-wgpu-hal.sh
 
 pushd ALVR
 cargo update
-cargo xtask prepare-deps --platform android $@
+cargo xtask prepare-deps --platform android
 popd
 
 rm -r cardboard

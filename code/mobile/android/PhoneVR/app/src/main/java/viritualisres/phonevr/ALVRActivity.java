@@ -27,6 +27,8 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
@@ -100,10 +102,10 @@ public class ALVRActivity extends AppCompatActivity
         int width = displayMetrics.widthPixels;
         int height = displayMetrics.heightPixels;
 
-        // get refresh rate of the device
+        // get supported refresh rates of the device (active rate first)
         Display display = getWindowManager().getDefaultDisplay();
-        float refreshRate = display.getRefreshRate();
-        Log.i(TAG, "Refresh rate: " + refreshRate);
+        float[] refreshRates = getSupportedRefreshRates(display);
+        Log.i(TAG, "Active refresh rate: " + display.getRefreshRate());
 
         // Options chosen on the Settings screen (InitActivity -> Settings).
         SharedPreferences appSettings = getSharedPreferences(SettingsActivity.PREFS, MODE_PRIVATE);
@@ -113,7 +115,7 @@ public class ALVRActivity extends AppCompatActivity
                         SettingsActivity.DEFAULT_ARCORE_ENABLED);
         Log.i(TAG, "ARCore enabled in settings: " + enableARCore);
 
-        initializeNative(width, height, refreshRate, enableARCore);
+        initializeNative(width, height, refreshRates, enableARCore);
         setStreamFovScaleNative(
                 appSettings.getFloat(
                         SettingsActivity.KEY_FOV_SCALE, SettingsActivity.DEFAULT_FOV_SCALE));
@@ -298,8 +300,36 @@ public class ALVRActivity extends AppCompatActivity
                                 | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
     }
 
+    private static float[] getSupportedRefreshRates(Display display) {
+        List<Float> rates = new ArrayList<>();
+        rates.add(display.getRefreshRate());
+        if (VERSION.SDK_INT >= VERSION_CODES.M) {
+            for (Display.Mode mode : display.getSupportedModes()) {
+                float rate = mode.getRefreshRate();
+                if (rate < 45.0f) {
+                    continue;
+                }
+                boolean exists = false;
+                for (float existing : rates) {
+                    if (Math.abs(existing - rate) < 0.5f) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    rates.add(rate);
+                }
+            }
+        }
+        float[] out = new float[rates.size()];
+        for (int i = 0; i < rates.size(); i++) {
+            out[i] = rates.get(i);
+        }
+        return out;
+    }
+
     private native void initializeNative(
-            int screenWidth, int screenHeight, float screenRefreshRate, boolean enableARCore);
+            int screenWidth, int screenHeight, float[] refreshRates, boolean enableARCore);
 
     private native void setStreamFovScaleNative(float scale);
 

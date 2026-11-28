@@ -1,0 +1,33 @@
+--- a/src/gles/egl.rs	2006-07-24 06:51:28.000000000 +0530
++++ b/src/gles/egl.rs	2026-11-28 18:28:03.806030660 +0530
+@@ -514,6 +514,10 @@
+                 None
+             };
+ 
++            // ALVR: share GL objects with the app's current EGL context, so textures created by the
++            // app (glGenTextures) are visible inside this context.
++            let share_context = egl.get_current_context();
++
+             let create_context = |api, base_attributes: &[khronos_egl::Int]| {
+                 egl.bind_api(api)?;
+ 
+@@ -540,7 +544,7 @@
+                     let mut context_attributes = base_attributes.to_vec();
+                     context_attributes.extend(&robustness_attributes);
+ 
+-                    match egl.create_context(display, config, None, &context_attributes) {
++                    match egl.create_context(display, config, share_context, &context_attributes) {
+                         Ok(context) => {
+                             match robustness {
+                                 Some(Robustness::Core) => {
+@@ -983,7 +987,9 @@
+             });
+         }
+ 
+-        if self.flags.contains(wgt::InstanceFlags::VALIDATION) && gl.supports_debug() {
++        // PHONEVR: GL debug output stays off; the PowerVR GE8300 driver crashes while formatting
++        // one of its own debug messages inside glTexSubImage2D (SIGSEGV in strlen/vsnprintf).
++        if false && self.flags.contains(wgt::InstanceFlags::VALIDATION) && gl.supports_debug() {
+             log::debug!("Enabling GLES debug output");
+             unsafe { gl.enable(glow::DEBUG_OUTPUT) };
+             unsafe { gl.debug_message_callback(super::gl_debug_message_callback) };
