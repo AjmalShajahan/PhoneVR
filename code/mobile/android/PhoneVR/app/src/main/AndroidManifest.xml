@@ -34,7 +34,7 @@
         android:required="false" />
     <uses-feature
         android:name="android.hardware.camera"
-        android:required="true" />
+        android:required="false" />
 
     <application
         android:name=".ErrorReporting"

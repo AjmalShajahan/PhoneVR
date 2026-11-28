@@ -44,8 +44,12 @@ public class ALVRActivity extends AppCompatActivity
 
     // Permission request codes
     private static final int PERMISSIONS_REQUEST_CODE = 2;
+    private static final int CAMERA_PERMISSION_REQUEST_CODE = 3;
 
     private GLSurfaceView glView;
+    private boolean enableARCore;
+    private boolean pendingRecordAudioPrompt;
+    private boolean cameraPermissionRequested;
 
     private final BatteryMonitor bMonitor = new BatteryMonitor(this);
 
@@ -109,12 +113,13 @@ public class ALVRActivity extends AppCompatActivity
 
         // Options chosen on the Settings screen (InitActivity -> Settings).
         SharedPreferences appSettings = getSharedPreferences(SettingsActivity.PREFS, MODE_PRIVATE);
-        boolean enableARCore =
+        enableARCore =
                 appSettings.getBoolean(
                         SettingsActivity.KEY_ARCORE_ENABLED,
                         SettingsActivity.DEFAULT_ARCORE_ENABLED);
         Log.i(TAG, "ARCore enabled in settings: " + enableARCore);
 
+        pendingRecordAudioPrompt = !isRecordAudioEnabled();
         initializeNative(width, height, refreshRates, enableARCore);
         setStreamFovScaleNative(
                 appSettings.getFloat(
@@ -177,6 +182,10 @@ public class ALVRActivity extends AppCompatActivity
             ActivityCompat.requestPermissions(this, permissions, PERMISSIONS_REQUEST_CODE);
 
             return;
+        }
+
+        if (!pendingRecordAudioPrompt) {
+            requestOptionalCameraPermissionIfNeeded();
         }
 
         glView.onResume();
@@ -269,23 +278,59 @@ public class ALVRActivity extends AppCompatActivity
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    private boolean isCameraEnabled() {
+        return ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean isRecordAudioEnabled() {
+        return ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestOptionalCameraPermissionIfNeeded() {
+        if (enableARCore && !isCameraEnabled() && !cameraPermissionRequested) {
+            cameraPermissionRequested = true;
+            ActivityCompat.requestPermissions(
+                    this,
+                    new String[] {Manifest.permission.CAMERA},
+                    CAMERA_PERMISSION_REQUEST_CODE);
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(
             int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (!isReadExternalStorageEnabled()) {
-            Toast.makeText(this, R.string.read_storage_permission, Toast.LENGTH_LONG).show();
-            if (!ActivityCompat.shouldShowRequestPermissionRationale(
-                    this, Manifest.permission.READ_EXTERNAL_STORAGE)) {
-                // Permission denied with checking "Do not ask again". Note that in Android R
-                // "Do not ask again" is not available anymore.
-                Intent intent = new Intent();
-                intent.setAction(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-                intent.setData(Uri.fromParts("package", getPackageName(), null));
-                startActivity(intent);
+        if (requestCode == PERMISSIONS_REQUEST_CODE && VERSION.SDK_INT < VERSION_CODES.Q) {
+            if (!isReadExternalStorageEnabled()) {
+                Toast.makeText(this, R.string.read_storage_permission, Toast.LENGTH_LONG).show();
+                if (!ActivityCompat.shouldShowRequestPermissionRationale(
+                        this, Manifest.permission.READ_EXTERNAL_STORAGE)) {
+                    // Permission denied with checking "Do not ask again". Note that in Android R
+                    // "Do not ask again" is not available anymore.
+                    Intent intent = new Intent();
+                    intent.setAction(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    intent.setData(Uri.fromParts("package", getPackageName(), null));
+                    startActivity(intent);
+                }
+                finish();
             }
-            finish();
+            return;
         }
+
+        if (requestCode == CAMERA_PERMISSION_REQUEST_CODE) {
+            if (!isCameraEnabled()) {
+                Log.i(TAG, "Camera permission denied; using 3DoF tracking");
+            }
+            return;
+        }
+
+        pendingRecordAudioPrompt = false;
+        if (!isRecordAudioEnabled()) {
+            Log.i(TAG, "Microphone permission denied; continuing without VR mic");
+        }
+        requestOptionalCameraPermissionIfNeeded();
     }
 
     private void setImmersiveSticky() {

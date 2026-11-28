@@ -25,7 +25,7 @@
     <string name="pick_logfile">Pick a log file to open</string>
     <string name="use_phonevr_legacy_streamer">Use PhoneVR(GoogleVR API) legacy Server</string>
     <string name="use_alvr_streamer_recommended">Connect to ALVR Server</string>
-    <string name="phonevr_support_common">This fork of PhoneVR is only compatible with ALVR 21.0.0-dev14</string>
+    <string name="phonevr_support_common">This fork of PhoneVR is only compatible with ALVR 21.0.0-dev17</string>
     <string-array name="logsFiles">
         <item>pvrlog.txt</item>
         <item>pvrDebuglog.txt</item>
