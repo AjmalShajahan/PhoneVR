@@ -7,7 +7,6 @@ import androidx.test.core.app.takeScreenshot
 import androidx.test.core.graphics.writeToTestStorage
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.click
-import androidx.test.espresso.action.ViewActions.pressBack
 import androidx.test.espresso.matcher.ViewMatchers.isRoot
 import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
@@ -199,7 +198,16 @@ class ALVRActivityTest : PVRInstrumentationBase() {
         onView(withId(R.id.ui_settings_button)).perform(click())
         sleep(1000)
         takeScreenshot().writeToTestStorage("${javaClass.simpleName}_${nameRule.methodName}_Popup")
-        onView(isRoot()).perform(pressBack()) // Close popup
+
+        // Verify Room-Peek menu toggle can turn passthrough on and back off cleanly.
+        onView(withText(R.string.room_peek_toggle)).perform(click())
+        sleep(1000)
+        takeScreenshot()
+            .writeToTestStorage("${javaClass.simpleName}_${nameRule.methodName}_RoomPeek")
+        onView(withId(R.id.ui_settings_button)).perform(click())
+        sleep(500)
+        onView(withText(R.string.room_peek_toggle)).perform(click())
+        sleep(500)
 
         lookFrontDown()
         waitForADBTelnetServer() // Wait for ADBTelnetServer to execute rotation

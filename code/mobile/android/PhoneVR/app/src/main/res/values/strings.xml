@@ -43,6 +43,15 @@
     <string name="switch_phonevr_server">PhoneVR Settings</string>
     <string name="remember_choice">Remember choice</string>
     <string name="max_brightness">Max Brightness</string>
+    <string name="room_peek_toggle">Room Peek (Passthrough)</string>
+    <string name="room_peek_on">Room-Peek ON (double-tap or hold Vol- to exit)</string>
+    <string name="room_peek_off">Room-Peek OFF</string>
+    <string name="room_peek_requires_arcore">Room-Peek requires ARCore. Enable ARCore in PhoneVR Settings.</string>
+    <string name="room_peek_camera_permission">Camera permission is required for Room-Peek passthrough.</string>
+    <string name="room_peek_camera_denied_settings">Camera permission is disabled. Grant Camera permission in App Settings to use Room-Peek.</string>
+    <string name="room_peek_arcore_unavailable">Room-Peek unavailable: ARCore could not initialize on this device.</string>
+    <string name="room_peek_camera_unavailable">Room-Peek unavailable: no rear camera found.</string>
+    <string name="refresh_rate_capped_arcore">Display capped at ~%1$d Hz while ARCore camera is active (ALVR set to %2$d Hz). Set ALVR to 60 Hz or disable ARCore in PhoneVR Settings for 90+ Hz.</string>
     <string name="settings">Settings</string>
     <string name="settings_title">PhoneVR settings</string>
     <string name="settings_arcore">Use ARCore position tracking</string>

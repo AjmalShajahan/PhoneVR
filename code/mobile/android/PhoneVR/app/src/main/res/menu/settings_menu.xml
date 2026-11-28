@@ -10,4 +10,8 @@
         android:id="@+id/max_brightness_toggle"
         android:title="@string/max_brightness"
         android:checkable="true"/>
+    <item
+        android:id="@+id/room_peek_toggle"
+        android:title="@string/room_peek_toggle"
+        android:checkable="true"/>
 </menu>

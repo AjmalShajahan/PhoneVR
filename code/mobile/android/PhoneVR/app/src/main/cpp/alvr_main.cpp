@@ -2,9 +2,12 @@
 #include "arcore_c_api.h"
 #include "cardboard.h"
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 #include <EGL/egl.h>
 #include <algorithm>
+#include <android/api-level.h>
 #include <android/log.h>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -190,6 +193,7 @@ constexpr float ARCORE_FLOOR_REANCHOR_MARGIN_M = 0.03f;
 struct NativeContext {
     JavaVM *javaVm = nullptr;
     jobject javaContext = nullptr;
+    bool androidContextInitialized = false;
 
     CardboardHeadTracker *headTracker = nullptr;
     phonevr::HeadOrientationFilter headFilter;
@@ -206,7 +210,9 @@ struct NativeContext {
     float streamFovScale = STREAM_FOV_SCALE;
     int heightMode = ARCORE_HEIGHT_MODE;
     bool arSessionRunning = false;  // ArSession_resume() done and not yet paused; under arMutex
+    bool arFrameReady = false;      // Latest ArSession_update produced a valid camera timestamp
     int videoFramesSeen = 0;        // decoded frames since the stream started (render thread)
+    uint64_t streamingStartedNs = 0;
     ArSession *arSession = nullptr;
     ArFrame *arFrame = nullptr;
     // Anchor on the lowest horizontal plane found so far (taken to be the floor). An anchor keeps
@@ -217,6 +223,30 @@ struct NativeContext {
     uint64_t lastFloorBlendNs = 0;
     GLuint arTexture = 0;
     std::mutex arMutex;
+
+    // Camera passthrough ("Room-Peek") state & GL resources (render thread owns GL objects).
+    std::atomic<bool> passthroughEnabled{false};
+    std::atomic<int> displayRotation{1};  // Surface.ROTATION_90 (landscape-left default)
+    std::atomic<bool> arHasCameraGeometry{false};
+    std::atomic<float> targetRefreshRate{60.0f};
+    std::atomic<bool> warnedRefreshRateCap{false};
+    jmethodID setTargetRefreshRateMethod = nullptr;
+    jmethodID onRefreshRateCappedMethod = nullptr;
+    jmethodID setFallbackCameraTextureMethod = nullptr;
+    jmethodID updateFallbackCameraMethod = nullptr;
+    GLuint camera2Texture = 0;
+    std::atomic<bool> camera2Notified{false};
+    GLuint passthroughProgram = 0;
+    GLuint passthroughFbo = 0;
+    GLuint passthroughTexture = 0;
+    GLuint passthroughVbo = 0;
+    GLuint passthroughVao = 0;
+    GLint passthroughPosLoc = -1;
+    GLint passthroughUvLoc = -1;
+    GLint passthroughTexLoc = -1;
+    GLint passthroughTexMatLoc = -1;
+    int passthroughWidth = 0;
+    int passthroughHeight = 0;
 
     // Pose state written by the render thread (updateARCoreTracking) and read by any thread
     // that calls getPose(), for example the input thread. Guarded by poseMutex.
@@ -544,6 +574,454 @@ static bool updateFloorAnchor(float *outFloorY) {
     return haveFloor;
 }
 
+static bool createAndConfigureARCoreSession(JNIEnv *env) {
+    std::lock_guard<std::mutex> lock(CTX.arMutex);
+    if (CTX.arcoreEnabled && CTX.arSession != nullptr) {
+        return true;
+    }
+
+    ArSession *session = nullptr;
+    if (ArSession_create(env, CTX.javaContext, &session) != AR_SUCCESS) {
+        info("ARCore ERROR: could not create session (is Google Play Services for AR "
+             "installed and Camera permission granted?); continuing without ARCore");
+        return false;
+    }
+
+    ArConfig *arConfig = nullptr;
+    ArConfig_create(session, &arConfig);
+
+    // Explicitly disable everything we don't need, to preserve CPU and battery.
+    ArConfig_setDepthMode(session, arConfig, AR_DEPTH_MODE_DISABLED);
+    ArConfig_setLightEstimationMode(session, arConfig, AR_LIGHT_ESTIMATION_MODE_DISABLED);
+    ArConfig_setPlaneFindingMode(
+        session, arConfig, AR_PLANE_FINDING_MODE_HORIZONTAL_AND_VERTICAL);
+    ArConfig_setCloudAnchorMode(session, arConfig, AR_CLOUD_ANCHOR_MODE_DISABLED);
+    // Don't block waiting for a new camera image.
+    ArConfig_setUpdateMode(session, arConfig, AR_UPDATE_MODE_LATEST_CAMERA_IMAGE);
+
+    ArStatus configureStatus = ArSession_configure(session, arConfig);
+    ArConfig_destroy(arConfig);
+
+    if (configureStatus != AR_SUCCESS) {
+        info("ARCore ERROR: could not configure session (status %d); continuing without ARCore",
+             (int) configureStatus);
+        ArSession_destroy(session);
+        return false;
+    }
+
+    ArFrame *frame = nullptr;
+    ArFrame_create(session, &frame);
+    CTX.arSession = session;
+    CTX.arFrame = frame;
+    CTX.arcoreEnabled = true;
+    CTX.arFrameReady = false;
+    CTX.arHasCameraGeometry = false;
+    info("ARCore session created and configured");
+    return true;
+}
+
+static GLuint compilePassthroughShader(GLenum type, const char *source) {
+    GLuint shader = glCreateShader(type);
+    if (shader == 0) {
+        return 0;
+    }
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    GLint compiled = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (!compiled) {
+        char logBuf[512] = {};
+        glGetShaderInfoLog(shader, sizeof(logBuf), nullptr, logBuf);
+        info("Passthrough shader compile failed (type=0x%x): %s", (unsigned) type, logBuf);
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+static GLuint buildPassthroughProgram(const char *vertSrc, const char *fragSrc) {
+    GLuint vs = compilePassthroughShader(GL_VERTEX_SHADER, vertSrc);
+    if (vs == 0) {
+        return 0;
+    }
+    GLuint fs = compilePassthroughShader(GL_FRAGMENT_SHADER, fragSrc);
+    if (fs == 0) {
+        glDeleteShader(vs);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    if (prog == 0) {
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        return 0;
+    }
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char logBuf[512] = {};
+        glGetProgramInfoLog(prog, sizeof(logBuf), nullptr, logBuf);
+        info("Passthrough program link failed: %s", logBuf);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
+static void resetPassthroughGlResources(bool glContextValid) {
+    if (glContextValid) {
+        if (CTX.passthroughProgram != 0) {
+            glDeleteProgram(CTX.passthroughProgram);
+        }
+        if (CTX.passthroughFbo != 0) {
+            glDeleteFramebuffers(1, &CTX.passthroughFbo);
+        }
+        if (CTX.passthroughTexture != 0) {
+            glDeleteTextures(1, &CTX.passthroughTexture);
+        }
+        if (CTX.passthroughVbo != 0) {
+            glDeleteBuffers(1, &CTX.passthroughVbo);
+        }
+        if (CTX.passthroughVao != 0) {
+            glDeleteVertexArrays(1, &CTX.passthroughVao);
+        }
+        if (CTX.camera2Texture != 0) {
+            glDeleteTextures(1, &CTX.camera2Texture);
+        }
+    }
+    CTX.passthroughProgram = 0;
+    CTX.passthroughFbo = 0;
+    CTX.passthroughTexture = 0;
+    CTX.passthroughVbo = 0;
+    CTX.passthroughVao = 0;
+    CTX.camera2Texture = 0;
+    CTX.camera2Notified = false;
+    CTX.passthroughPosLoc = -1;
+    CTX.passthroughUvLoc = -1;
+    CTX.passthroughTexLoc = -1;
+    CTX.passthroughTexMatLoc = -1;
+    CTX.passthroughWidth = 0;
+    CTX.passthroughHeight = 0;
+}
+
+static void notifyJavaFallbackCameraTexture(GLuint texId);
+static bool queryFallbackCameraFrame(float outMat[16], int outParams[3]);
+
+static bool ensurePassthroughGlResources(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+
+    if (CTX.passthroughProgram == 0) {
+        const char *ext = (const char *) glGetString(GL_EXTENSIONS);
+        const bool hasEssl3 = ext && strstr(ext, "GL_OES_EGL_image_external_essl3") != nullptr;
+
+        if (hasEssl3) {
+            static const char *kVert300 =
+                "#version 300 es\n"
+                "uniform mat4 uTexMatrix;\n"
+                "in vec2 aPos;\n"
+                "in vec2 aTexCoord;\n"
+                "out vec2 vTexCoord;\n"
+                "void main() {\n"
+                "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+                "    vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;\n"
+                "}\n";
+            static const char *kFrag300 =
+                "#version 300 es\n"
+                "#extension GL_OES_EGL_image_external_essl3 : require\n"
+                "precision mediump float;\n"
+                "uniform samplerExternalOES uTexture;\n"
+                "in vec2 vTexCoord;\n"
+                "out vec4 fragColor;\n"
+                "void main() {\n"
+                "    fragColor = texture(uTexture, vTexCoord);\n"
+                "}\n";
+            CTX.passthroughProgram = buildPassthroughProgram(kVert300, kFrag300);
+        }
+
+        if (CTX.passthroughProgram == 0) {
+            static const char *kVert100 =
+                "uniform mat4 uTexMatrix;\n"
+                "attribute vec2 aPos;\n"
+                "attribute vec2 aTexCoord;\n"
+                "varying vec2 vTexCoord;\n"
+                "void main() {\n"
+                "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+                "    vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;\n"
+                "}\n";
+            static const char *kFrag100 =
+                "#extension GL_OES_EGL_image_external : require\n"
+                "precision mediump float;\n"
+                "uniform samplerExternalOES uTexture;\n"
+                "varying vec2 vTexCoord;\n"
+                "void main() {\n"
+                "    gl_FragColor = texture2D(uTexture, vTexCoord);\n"
+                "}\n";
+            CTX.passthroughProgram = buildPassthroughProgram(kVert100, kFrag100);
+        }
+
+        if (CTX.passthroughProgram == 0) {
+            return false;
+        }
+        CTX.passthroughPosLoc = glGetAttribLocation(CTX.passthroughProgram, "aPos");
+        CTX.passthroughUvLoc = glGetAttribLocation(CTX.passthroughProgram, "aTexCoord");
+        CTX.passthroughTexLoc = glGetUniformLocation(CTX.passthroughProgram, "uTexture");
+        CTX.passthroughTexMatLoc = glGetUniformLocation(CTX.passthroughProgram, "uTexMatrix");
+    }
+
+    if (CTX.passthroughVao == 0) {
+        GLint prevVao = 0;
+        GLint prevArrayBuf = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
+
+        glGenVertexArrays(1, &CTX.passthroughVao);
+        glGenBuffers(1, &CTX.passthroughVbo);
+
+        glBindVertexArray(CTX.passthroughVao);
+        glBindBuffer(GL_ARRAY_BUFFER, CTX.passthroughVbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(float) * 16, nullptr, GL_DYNAMIC_DRAW);
+        if (CTX.passthroughPosLoc >= 0) {
+            glEnableVertexAttribArray((GLuint) CTX.passthroughPosLoc);
+            glVertexAttribPointer((GLuint) CTX.passthroughPosLoc, 2, GL_FLOAT, GL_FALSE,
+                                  sizeof(float) * 4, (const void *) 0);
+        }
+        if (CTX.passthroughUvLoc >= 0) {
+            glEnableVertexAttribArray((GLuint) CTX.passthroughUvLoc);
+            glVertexAttribPointer((GLuint) CTX.passthroughUvLoc, 2, GL_FLOAT, GL_FALSE,
+                                  sizeof(float) * 4, (const void *) (sizeof(float) * 2));
+        }
+
+        glBindBuffer(GL_ARRAY_BUFFER, (GLuint) prevArrayBuf);
+        glBindVertexArray((GLuint) prevVao);
+    }
+
+    if (CTX.passthroughTexture == 0 || CTX.passthroughFbo == 0 ||
+        CTX.passthroughWidth != width || CTX.passthroughHeight != height) {
+        if (CTX.passthroughFbo != 0) {
+            glDeleteFramebuffers(1, &CTX.passthroughFbo);
+            CTX.passthroughFbo = 0;
+        }
+        if (CTX.passthroughTexture != 0) {
+            glDeleteTextures(1, &CTX.passthroughTexture);
+            CTX.passthroughTexture = 0;
+        }
+
+        GLint prevTex2D = 0;
+        GLint prevFbo = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+
+        glGenTextures(1, &CTX.passthroughTexture);
+        glBindTexture(GL_TEXTURE_2D, CTX.passthroughTexture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     nullptr);
+
+        glGenFramebuffers(1, &CTX.passthroughFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, CTX.passthroughFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               CTX.passthroughTexture, 0);
+
+        GLenum fbStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint) prevFbo);
+        glBindTexture(GL_TEXTURE_2D, (GLuint) prevTex2D);
+
+        if (fbStatus != GL_FRAMEBUFFER_COMPLETE) {
+            info("Passthrough FBO incomplete: 0x%x", (unsigned) fbStatus);
+            glDeleteFramebuffers(1, &CTX.passthroughFbo);
+            glDeleteTextures(1, &CTX.passthroughTexture);
+            CTX.passthroughFbo = 0;
+            CTX.passthroughTexture = 0;
+            return false;
+        }
+
+        CTX.passthroughWidth = width;
+        CTX.passthroughHeight = height;
+        info("Passthrough offscreen target initialized: %dx%d", width, height);
+    }
+
+    return true;
+}
+
+static bool renderPassthroughToEyeTexture() {
+    const int eyeWidth = CTX.screenWidth / 2;
+    const int eyeHeight = CTX.screenHeight;
+    if (!ensurePassthroughGlResources(eyeWidth, eyeHeight)) {
+        return false;
+    }
+
+    static const float kQuadNdc[8] = {
+        -1.0f, -1.0f,
+         1.0f, -1.0f,
+        -1.0f,  1.0f,
+         1.0f,  1.0f,
+    };
+    float quadUvs[8] = {
+        0.0f, 0.0f,
+        1.0f, 0.0f,
+        0.0f, 1.0f,
+        1.0f, 1.0f,
+    };
+
+    bool canSampleCamera = false;
+    GLuint cameraTex = 0;
+    float texMatrix[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    {
+        std::lock_guard<std::mutex> lock(CTX.arMutex);
+        if (CTX.arcoreEnabled && CTX.arSession != nullptr && CTX.arFrame != nullptr &&
+            CTX.arSessionRunning && CTX.arFrameReady && CTX.arTexture != 0) {
+            ArFrame_transformCoordinates2d(
+                CTX.arSession,
+                CTX.arFrame,
+                AR_COORDINATES_2D_OPENGL_NORMALIZED_DEVICE_COORDINATES,
+                4,
+                kQuadNdc,
+                AR_COORDINATES_2D_TEXTURE_NORMALIZED,
+                quadUvs);
+            cameraTex = CTX.arTexture;
+            canSampleCamera = true;
+        }
+    }
+
+    // Camera2 fallback for 3DoF mode (when ARCore is disabled in Settings or unsupported).
+    if (!canSampleCamera && (!CTX.arcoreEnabled || CTX.arSession == nullptr)) {
+        if (CTX.camera2Texture == 0) {
+            glGenTextures(1, &CTX.camera2Texture);
+            glBindTexture(GL_TEXTURE_EXTERNAL_OES, CTX.camera2Texture);
+            glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+            CTX.camera2Notified = false;
+        }
+        if (CTX.camera2Texture != 0 && !CTX.camera2Notified.exchange(true)) {
+            notifyJavaFallbackCameraTexture(CTX.camera2Texture);
+        }
+        int camParams[3] = {0, 0, 0};  // width, height, relativeRotationDeg
+        if (CTX.camera2Texture != 0 && queryFallbackCameraFrame(texMatrix, camParams) &&
+            camParams[0] > 0 && camParams[1] > 0) {
+            const int relRot = ((camParams[2] % 360) + 360) % 360;
+            const bool swapDims = (relRot == 90 || relRot == 270);
+            const float orientedW = (float) (swapDims ? camParams[1] : camParams[0]);
+            const float orientedH = (float) (swapDims ? camParams[0] : camParams[1]);
+            const float camAspect = orientedW / orientedH;
+            const float eyeAspect = (float) eyeWidth / (float) eyeHeight;
+            const float scaleX = (camAspect > eyeAspect) ? (eyeAspect / camAspect) : 1.0f;
+            const float scaleY = (camAspect < eyeAspect) ? (camAspect / eyeAspect) : 1.0f;
+            const float x0 = 0.5f - 0.5f * scaleX;
+            const float x1 = 0.5f + 0.5f * scaleX;
+            const float y0 = 0.5f - 0.5f * scaleY;
+            const float y1 = 0.5f + 0.5f * scaleY;
+            // Base UVs for (-1,-1), (1,-1), (-1,1), (1,1) in oriented screen space, then rotate
+            // into sensor buffer coordinates before uTexMatrix (SurfaceTexture.getTransformMatrix).
+            const float baseU[4] = {x0, x1, x0, x1};
+            const float baseV[4] = {y0, y0, y1, y1};
+            for (int i = 0; i < 4; i++) {
+                const float u = baseU[i];
+                const float v = baseV[i];
+                if (relRot == 90) {
+                    quadUvs[i * 2] = 1.0f - v;
+                    quadUvs[i * 2 + 1] = u;
+                } else if (relRot == 180) {
+                    quadUvs[i * 2] = 1.0f - u;
+                    quadUvs[i * 2 + 1] = 1.0f - v;
+                } else if (relRot == 270) {
+                    quadUvs[i * 2] = v;
+                    quadUvs[i * 2 + 1] = 1.0f - u;
+                } else {
+                    quadUvs[i * 2] = u;
+                    quadUvs[i * 2 + 1] = v;
+                }
+            }
+            cameraTex = CTX.camera2Texture;
+            canSampleCamera = true;
+        }
+    }
+
+    GLint prevFbo = 0;
+    GLint prevProgram = 0;
+    GLint prevVao = 0;
+    GLint prevArrayBuf = 0;
+    GLint prevViewport[4] = {};
+    GLint prevActiveTex = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+
+    const GLboolean prevDepthTest = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean prevBlend = glIsEnabled(GL_BLEND);
+    const GLboolean prevCullFace = glIsEnabled(GL_CULL_FACE);
+    const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, CTX.passthroughFbo);
+    glViewport(0, 0, eyeWidth, eyeHeight);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+
+    glClearColor(0.04f, 0.04f, 0.06f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (canSampleCamera) {
+        const float vertices[16] = {
+            kQuadNdc[0], kQuadNdc[1], quadUvs[0], quadUvs[1],
+            kQuadNdc[2], kQuadNdc[3], quadUvs[2], quadUvs[3],
+            kQuadNdc[4], kQuadNdc[5], quadUvs[4], quadUvs[5],
+            kQuadNdc[6], kQuadNdc[7], quadUvs[6], quadUvs[7],
+        };
+
+        glUseProgram(CTX.passthroughProgram);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, cameraTex);
+        if (CTX.passthroughTexLoc >= 0) {
+            glUniform1i(CTX.passthroughTexLoc, 0);
+        }
+        if (CTX.passthroughTexMatLoc >= 0) {
+            glUniformMatrix4fv(CTX.passthroughTexMatLoc, 1, GL_FALSE, texMatrix);
+        }
+
+        glBindVertexArray(CTX.passthroughVao);
+        glBindBuffer(GL_ARRAY_BUFFER, CTX.passthroughVbo);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    }
+
+    if (prevDepthTest) glEnable(GL_DEPTH_TEST);
+    if (prevBlend) glEnable(GL_BLEND);
+    if (prevCullFace) glEnable(GL_CULL_FACE);
+    if (prevScissor) glEnable(GL_SCISSOR_TEST);
+
+    glActiveTexture((GLenum) prevActiveTex);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint) prevArrayBuf);
+    glBindVertexArray((GLuint) prevVao);
+    glUseProgram((GLuint) prevProgram);
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint) prevFbo);
+    drainGlErrors("renderPassthroughToEyeTexture");
+    return true;
+}
+
 // Updates ARCore once per render frame and publishes what getPose() needs: the ARCore position
 // and the orientation correction. Must be called from the render thread, with the app's EGL
 // context current (ArSession_update requires it).
@@ -559,6 +1037,8 @@ static void startARCoreSession(const char *why) {
         return;
     }
     CTX.arSessionRunning = true;
+    CTX.arFrameReady = false;
+    CTX.arHasCameraGeometry = false;
     info("ARCore: camera session started (%s)", why);
 }
 
@@ -571,6 +1051,7 @@ static void stopARCoreSession(const char *why) {
         }
         ArSession_pause(CTX.arSession);
         CTX.arSessionRunning = false;
+        CTX.arFrameReady = false;
     }
     {
         std::lock_guard<std::mutex> lock(CTX.poseMutex);
@@ -593,6 +1074,12 @@ static void updateARCoreTracking() {
         return;
     }
 
+    if (!CTX.arHasCameraGeometry.load() && CTX.screenWidth > 1 && CTX.screenHeight > 0) {
+        ArSession_setDisplayGeometry(
+            CTX.arSession, CTX.displayRotation.load(), CTX.screenWidth / 2, CTX.screenHeight);
+        CTX.arHasCameraGeometry = true;
+    }
+
     static uint64_t lastLogNs = 0;
     uint64_t nowNs = GetBootTimeNano();
     bool shouldLog = nowNs - lastLogNs >= 1000000000ULL;
@@ -605,6 +1092,10 @@ static void updateARCoreTracking() {
         }
         return;
     }
+
+    int64_t arTimestampNs = 0;
+    ArFrame_getTimestamp(CTX.arSession, CTX.arFrame, &arTimestampNs);
+    CTX.arFrameReady = (arTimestampNs != 0);
 
     ArCamera *arCamera = nullptr;
     ArFrame_acquireCamera(CTX.arSession, CTX.arFrame, &arCamera);
@@ -624,7 +1115,9 @@ static void updateARCoreTracking() {
 
     ArPose *arPose = nullptr;
     ArPose_create(CTX.arSession, nullptr, &arPose);
-    ArCamera_getDisplayOrientedPose(CTX.arSession, arCamera, arPose);
+    // Use physical camera pose so ArSession_setDisplayGeometry (used for passthrough UVs) does not
+    // alter the ARCore->Cardboard orientation calibration.
+    ArCamera_getPose(CTX.arSession, arCamera, arPose);
     // {qx, qy, qz, qw, tx, ty, tz}
     float raw[7] = {};
     ArPose_getPoseRaw(CTX.arSession, arPose, raw);
@@ -823,9 +1316,119 @@ void inputThread() {
 
         alvr_send_tracking(targetTimestampNs, &CTX.deviceMotion, 1, nullptr, nullptr);
 
-        deadline += std::chrono::nanoseconds((uint64_t) (1e9 / 60.f / 3));
+        const float hz = std::max(60.0f, CTX.targetRefreshRate.load());
+        deadline += std::chrono::nanoseconds((uint64_t) (1e9 / hz / 3.0));
         std::this_thread::sleep_until(deadline);
     }
+}
+
+class JniEnvScope {
+public:
+    JniEnvScope(JavaVM *vm) : vm_(vm) {
+        if (vm_ == nullptr) {
+            return;
+        }
+        jint status = vm_->GetEnv((void **) &env_, JNI_VERSION_1_6);
+        if (status == JNI_EDETACHED) {
+            if (vm_->AttachCurrentThread(&env_, nullptr) == JNI_OK) {
+                attached_ = true;
+            } else {
+                env_ = nullptr;
+            }
+        } else if (status != JNI_OK) {
+            env_ = nullptr;
+        }
+    }
+    ~JniEnvScope() {
+        if (attached_ && vm_ != nullptr) {
+            vm_->DetachCurrentThread();
+        }
+    }
+    JNIEnv *get() const { return env_; }
+
+private:
+    JavaVM *vm_ = nullptr;
+    JNIEnv *env_ = nullptr;
+    bool attached_ = false;
+};
+
+static void notifyJavaTargetRefreshRate(float refreshRateHz) {
+    if (CTX.javaContext == nullptr || CTX.setTargetRefreshRateMethod == nullptr ||
+        refreshRateHz <= 0.0f) {
+        return;
+    }
+    JniEnvScope scope(CTX.javaVm);
+    JNIEnv *env = scope.get();
+    if (env == nullptr) {
+        return;
+    }
+    env->CallVoidMethod(CTX.javaContext, CTX.setTargetRefreshRateMethod, (jfloat) refreshRateHz);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+}
+
+static void notifyJavaRefreshRateCapped(float actualFps, float targetHz) {
+    if (CTX.javaContext == nullptr || CTX.onRefreshRateCappedMethod == nullptr) {
+        return;
+    }
+    JniEnvScope scope(CTX.javaVm);
+    JNIEnv *env = scope.get();
+    if (env == nullptr) {
+        return;
+    }
+    env->CallVoidMethod(
+        CTX.javaContext, CTX.onRefreshRateCappedMethod, (jfloat) actualFps, (jfloat) targetHz);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+}
+
+static void notifyJavaFallbackCameraTexture(GLuint texId) {
+    if (CTX.javaContext == nullptr || CTX.setFallbackCameraTextureMethod == nullptr) {
+        return;
+    }
+    JniEnvScope scope(CTX.javaVm);
+    JNIEnv *env = scope.get();
+    if (env == nullptr) {
+        return;
+    }
+    env->CallVoidMethod(
+        CTX.javaContext, CTX.setFallbackCameraTextureMethod, (jint) texId);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+}
+
+static bool queryFallbackCameraFrame(float outMat[16], int outParams[3]) {
+    if (CTX.javaContext == nullptr || CTX.updateFallbackCameraMethod == nullptr) {
+        return false;
+    }
+    JniEnvScope scope(CTX.javaVm);
+    JNIEnv *env = scope.get();
+    if (env == nullptr) {
+        return false;
+    }
+    jfloatArray matArr = env->NewFloatArray(16);
+    jintArray paramsArr = env->NewIntArray(3);
+    if (matArr == nullptr || paramsArr == nullptr) {
+        if (matArr != nullptr) env->DeleteLocalRef(matArr);
+        if (paramsArr != nullptr) env->DeleteLocalRef(paramsArr);
+        return false;
+    }
+    jboolean ready = env->CallBooleanMethod(
+        CTX.javaContext, CTX.updateFallbackCameraMethod, matArr, paramsArr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        ready = JNI_FALSE;
+    }
+    if (ready == JNI_TRUE) {
+        env->GetFloatArrayRegion(matArr, 0, 16, outMat);
+        env->GetIntArrayRegion(paramsArr, 0, 3, outParams);
+    }
+    env->DeleteLocalRef(matArr);
+    env->DeleteLocalRef(paramsArr);
+    return ready == JNI_TRUE;
 }
 
 extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *) {
@@ -841,6 +1444,19 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_initia
     jfloatArray refreshRates,
     jboolean enableARCore) {
     CTX.javaContext = env->NewGlobalRef(obj);
+    jclass cls = env->GetObjectClass(obj);
+    if (cls != nullptr) {
+        CTX.setTargetRefreshRateMethod =
+            env->GetMethodID(cls, "setTargetRefreshRate", "(F)V");
+        CTX.onRefreshRateCappedMethod =
+            env->GetMethodID(cls, "onRefreshRateCapped", "(FF)V");
+        CTX.setFallbackCameraTextureMethod =
+            env->GetMethodID(cls, "setFallbackCameraTexture", "(I)V");
+        CTX.updateFallbackCameraMethod =
+            env->GetMethodID(cls, "updateFallbackCameraFrame", "([F[I)Z");
+        env->DeleteLocalRef(cls);
+    }
+    CTX.warnedRefreshRateCap = false;
     info("initializeNative: enableARCore=%d", (int) enableARCore);
 
     uint32_t viewWidth = (std::max(screenWidth, screenHeight) / 2) & ~15u;  // multiple of 16
@@ -849,7 +1465,10 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_initia
     // Route the Rust library's log output (including the reason for its aborts) to logcat.
     alvr_initialize_logging();
 
-    alvr_initialize_android_context((void *) CTX.javaVm, (void *) CTX.javaContext);
+    if (!CTX.androidContextInitialized) {
+        alvr_initialize_android_context((void *) CTX.javaVm, (void *) CTX.javaContext);
+        CTX.androidContextInitialized = true;
+    }
 
     constexpr jsize MAX_REFRESH_RATES = 16;
     static float refreshRatesBuffer[MAX_REFRESH_RATES];
@@ -863,6 +1482,7 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_initia
         refreshRatesBuffer[0] = 60.0f;
         rateCount = 1;
     }
+    CTX.targetRefreshRate = refreshRatesBuffer[0];
 
     AlvrClientCapabilities caps = {};
     caps.default_view_width = viewWidth;
@@ -884,44 +1504,35 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_initia
     Cardboard_initializeAndroid(CTX.javaVm, CTX.javaContext);
     CTX.headTracker = CardboardHeadTracker_create();
 
-    CTX.arcoreEnabled = (bool) enableARCore;
-    if (CTX.arcoreEnabled) {
-        if (ArSession_create(env, CTX.javaContext, &CTX.arSession) != AR_SUCCESS) {
-            info("ARCore ERROR: could not create session (is Google Play Services for AR "
-                 "installed?); continuing without ARCore");
-            CTX.arSession = nullptr;
-            CTX.arcoreEnabled = false;
-        }
+    CTX.arcoreEnabled = false;
+    if (enableARCore) {
+        createAndConfigureARCoreSession(env);
     }
+}
 
-    if (CTX.arcoreEnabled) {
-        ArConfig *arConfig = nullptr;
-        ArConfig_create(CTX.arSession, &arConfig);
+extern "C" JNIEXPORT jboolean JNICALL
+Java_viritualisres_phonevr_ALVRActivity_enableARCoreNative(JNIEnv *env, jobject) {
+    return createAndConfigureARCoreSession(env) ? JNI_TRUE : JNI_FALSE;
+}
 
-        // Explicitly disable everything we don't need, to preserve CPU and battery.
-        ArConfig_setDepthMode(CTX.arSession, arConfig, AR_DEPTH_MODE_DISABLED);
-        ArConfig_setLightEstimationMode(
-            CTX.arSession, arConfig, AR_LIGHT_ESTIMATION_MODE_DISABLED);
-        ArConfig_setPlaneFindingMode(
-            CTX.arSession, arConfig, AR_PLANE_FINDING_MODE_HORIZONTAL_AND_VERTICAL);
-        ArConfig_setCloudAnchorMode(CTX.arSession, arConfig, AR_CLOUD_ANCHOR_MODE_DISABLED);
-        // Don't block waiting for a new camera image.
-        ArConfig_setUpdateMode(CTX.arSession, arConfig, AR_UPDATE_MODE_LATEST_CAMERA_IMAGE);
+extern "C" JNIEXPORT void JNICALL
+Java_viritualisres_phonevr_ALVRActivity_setPassthroughEnabledNative(JNIEnv *,
+                                                                     jobject,
+                                                                     jboolean enabled) {
+    CTX.passthroughEnabled = (bool) enabled;
+    if (!enabled) {
+        CTX.camera2Notified = false;
+    }
+    info("Passthrough (Room-Peek): %s", enabled ? "ON" : "OFF");
+}
 
-        ArStatus configureStatus = ArSession_configure(CTX.arSession, arConfig);
-        ArConfig_destroy(arConfig);
-
-        if (configureStatus != AR_SUCCESS) {
-            info("ARCore ERROR: could not configure session (status %d); continuing without "
-                 "ARCore",
-                 (int) configureStatus);
-            ArSession_destroy(CTX.arSession);
-            CTX.arSession = nullptr;
-            CTX.arcoreEnabled = false;
-        } else {
-            ArFrame_create(CTX.arSession, &CTX.arFrame);
-            info("ARCore session created and configured");
-        }
+extern "C" JNIEXPORT void JNICALL
+Java_viritualisres_phonevr_ALVRActivity_setDisplayRotationNative(JNIEnv *,
+                                                                 jobject,
+                                                                 jint rotation) {
+    int prev = CTX.displayRotation.exchange((int) rotation);
+    if (prev != (int) rotation) {
+        CTX.arHasCameraGeometry = false;
     }
 }
 
@@ -944,6 +1555,7 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_destro
                                                                                         jobject) {
     alvr_destroy_opengl();
     alvr_destroy();
+    CTX.androidContextInitialized = false;
 
     CTX.headSensors.stop();
     CardboardHeadTracker_destroy(CTX.headTracker);
@@ -968,7 +1580,13 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_destro
             CTX.arSession = nullptr;
         }
         CTX.arcoreEnabled = false;
+        CTX.arSessionRunning = false;
+        CTX.arFrameReady = false;
+        CTX.arTexture = 0;
     }
+    CTX.passthroughEnabled = false;
+    CTX.arHasCameraGeometry = false;
+    resetPassthroughGlResources(false);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_resumeNative(JNIEnv *,
@@ -1027,6 +1645,7 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_setScr
     JNIEnv *, jobject, jint width, jint height) {
     CTX.screenWidth = width;
     CTX.screenHeight = height;
+    CTX.arHasCameraGeometry = false;
 
     CTX.renderingParamsChanged = true;
 }
@@ -1038,10 +1657,6 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_sendBa
 
 extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_renderNative(JNIEnv *,
                                                                                        jobject) {
-    // at the start of renderNative, right after alvr_resume(...), and right before the final draw:
-    LOG("EGLCHK ctx=%p surf=%p", eglGetCurrentContext(), eglGetCurrentSurface(EGL_DRAW));
-    EGLCHK("Start of renderNative()");
-
     if (CTX.renderingParamsChanged) {
         info("renderingParamsChanged, processing new params");
         uint8_t *buffer;
@@ -1089,6 +1704,13 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
 
         info("renderingParamsChanged, sending new view configs (FOV) to alvr");
         sendViewParams();
+    }
+
+    if (CTX.glContextRecreated) {
+        resetPassthroughGlResources(false);
+        std::lock_guard<std::mutex> lock(CTX.arMutex);
+        CTX.arTexture = 0;
+        CTX.arFrameReady = false;
     }
 
     // Note: if GL context is recreated, old resources are already freed.
@@ -1159,31 +1781,29 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
         }
         EGLCHK("after alvr_resume_opengl (restored)");
 
-        // ARCore needs a GL texture to write camera frames into. We never draw the camera
-        // image, but ARCore requires one. If the GL context was recreated the old texture is
-        // already gone; otherwise delete it so it doesn't leak.
-        if (CTX.arcoreEnabled && CTX.arSession != nullptr) {
-            if (CTX.arTexture != 0 && !CTX.glContextRecreated) {
-                glDeleteTextures(1, &CTX.arTexture);
-            }
-            GLuint arTextureIds[1] = {0};
-            glGenTextures(1, arTextureIds);
-            GL(glBindTexture(GL_TEXTURE_2D, arTextureIds[0]));
-            GL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
-            GL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
-            GL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
-            GL(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
-
-            {
-                std::lock_guard<std::mutex> lock(CTX.arMutex);
-                CTX.arTexture = arTextureIds[0];
-                ArSession_setCameraTextureName(CTX.arSession, CTX.arTexture);
-            }
-            info("ARCore camera texture initialized: %u", (unsigned) CTX.arTexture);
-        }
-
         CTX.renderingParamsChanged = false;
         CTX.glContextRecreated = false;
+    }
+
+    // Create/rebind ARCore's GL_TEXTURE_EXTERNAL_OES camera texture when needed (including when
+    // ARCore is enabled dynamically after CAMERA permission is granted mid-session).
+    if (CTX.arcoreEnabled && CTX.arSession != nullptr && CTX.arTexture == 0) {
+        GLuint arTextureIds[1] = {0};
+        glGenTextures(1, arTextureIds);
+        GL(glBindTexture(GL_TEXTURE_EXTERNAL_OES, arTextureIds[0]));
+        GL(glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+        GL(glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+        GL(glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+        GL(glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+        GL(glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0));
+
+        {
+            std::lock_guard<std::mutex> lock(CTX.arMutex);
+            CTX.arTexture = arTextureIds[0];
+            CTX.arFrameReady = false;
+            ArSession_setCameraTextureName(CTX.arSession, CTX.arTexture);
+        }
+        info("ARCore camera texture initialized: %u", (unsigned) CTX.arTexture);
     }
 
     AlvrEvent event;
@@ -1212,6 +1832,10 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
                  started.encoding_gamma,
                  started.enable_hdr,
                  started.enable_foveated_encoding);
+            if (started.refresh_rate_hint > 0.0f) {
+                CTX.targetRefreshRate = started.refresh_rate_hint;
+                notifyJavaTargetRefreshRate(started.refresh_rate_hint);
+            }
 
             // v21 delivers the negotiated foveation params directly in the event - no more
             // manual settings-JSON parsing needed here (settings.video.foveated_encoding, as
@@ -1219,6 +1843,7 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
             CTX.hasFrameMetadata = false;
             CTX.lastStreamBuffer = nullptr;
             CTX.videoFramesSeen = 0;
+            CTX.streamingStartedNs = GetBootTimeNano();
 
             // Upscaling: the stream is started_view_width x height, but when upscaling is on ALVR
             // renders into textures that are upscale_factor times bigger (it truncates the
@@ -1315,8 +1940,9 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
                 // which cannot be created on some phones (creating it then hangs), so leave it false.
                 constexpr bool FORCE_SOFTWARE_DECODER = false;
 
-                // Same options the stock ALVR client gets from the server's defaults.
-                AlvrMediacodecOption decoderOptions[3] = {};
+                // Same options the stock ALVR client gets from the server's defaults, plus
+                // standard Android 11+ (API 30) "low-latency" for non-Qualcomm decoders (MediaTek).
+                AlvrMediacodecOption decoderOptions[4] = {};
                 decoderOptions[0].key = "operating-rate";
                 decoderOptions[0].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
                 decoderOptions[0].value.int32 = INT32_MAX;
@@ -1326,6 +1952,13 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
                 decoderOptions[2].key = "vendor.qti-ext-dec-low-latency.enable";
                 decoderOptions[2].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
                 decoderOptions[2].value.int32 = 1;
+                size_t optionCount = 3;
+                if (android_get_device_api_level() >= 30) {
+                    decoderOptions[3].key = "low-latency";
+                    decoderOptions[3].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
+                    decoderOptions[3].value.int32 = 1;
+                    optionCount = 4;
+                }
 
                 AlvrDecoderConfig decoderConfig = {};
                 decoderConfig.codec = event.DECODER_CONFIG.codec;
@@ -1333,7 +1966,7 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
                 decoderConfig.max_buffering_frames = 1.5f;
                 decoderConfig.buffering_history_weight = 0.9f;
                 decoderConfig.options = decoderOptions;
-                decoderConfig.options_count = 3;
+                decoderConfig.options_count = optionCount;
                 decoderConfig.config_buffer =
                     reinterpret_cast<const uint8_t *>(configBuffer.data());
                 decoderConfig.config_buffer_size = configSize;
@@ -1342,6 +1975,10 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
                      "software=%d",
                      (int) decoderConfig.codec, (unsigned long long) configSize,
                      (int) FORCE_SOFTWARE_DECODER);
+                // The camera must be off before a decoder is created.
+                if (ARCORE_START_AFTER_VIDEO && CTX.arSessionRunning) {
+                    stopARCoreSession("decoder initializing");
+                }
                 // The saved frame belongs to the previous decoder, if there was one.
                 CTX.lastStreamBuffer = nullptr;
                 alvr_create_decoder(decoderConfig);
@@ -1369,11 +2006,26 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
             GL(glDeleteTextures(2, CTX.streamTextures));
             info("ALVR Poll Event: ALVR_EVENT_STREAMING_STOPPED, Stream stopped deleted "
                  "textures.");
+            if (CTX.passthroughEnabled.load() && CTX.arcoreEnabled && !CTX.arSessionRunning) {
+                startARCoreSession("passthrough active");
+            }
         }
     }
     // 4) right after the closing brace of the `while (alvr_poll_event(&event))` loop,
     //    before `CardboardEyeTextureDescription viewsDescs[2] = {};`
-    EGLCHK("after event loop");
+
+    const bool passthrough = CTX.passthroughEnabled.load();
+    if (passthrough && CTX.arcoreEnabled && CTX.arSession != nullptr && !CTX.arSessionRunning) {
+        const bool decoderWarming =
+            ARCORE_START_AFTER_VIDEO && CTX.streaming &&
+            CTX.videoFramesSeen < ARCORE_START_AFTER_VIDEO_FRAMES &&
+            (GetBootTimeNano() - CTX.streamingStartedNs < 500000000ULL);
+        if (!decoderWarming) {
+            startARCoreSession(CTX.streaming ? "passthrough enabled" : "passthrough in lobby");
+        }
+    } else if (!passthrough && ARCORE_START_AFTER_VIDEO && !CTX.streaming && CTX.arSessionRunning) {
+        stopARCoreSession("passthrough disabled in lobby");
+    }
 
     // Update ARCore on the render thread; getPose() then uses its position and correction.
     updateARCoreTracking();
@@ -1386,7 +2038,36 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
         viewsDesc.bottom_v = 0.0;
     }
 
-    if (CTX.streaming) {
+    bool renderedStream = false;
+    if (passthrough) {
+        // Keep draining decoded video frames while streaming so MediaCodec does not stall and
+        // returning to VR is instantaneous when Room-Peek is turned off.
+        if (CTX.streaming) {
+            void *streamHardwareBuffer = nullptr;
+            uint64_t timestampNs = 0;
+            if (alvr_get_frame(&timestampNs, &streamHardwareBuffer)) {
+                if (ARCORE_START_AFTER_VIDEO &&
+                    CTX.videoFramesSeen < ARCORE_START_AFTER_VIDEO_FRAMES &&
+                    ++CTX.videoFramesSeen >= ARCORE_START_AFTER_VIDEO_FRAMES) {
+                    startARCoreSession("video is flowing");
+                }
+                CTX.lastStreamBuffer = streamHardwareBuffer;
+                CTX.lastStreamTimestampNs = timestampNs;
+                AlvrVideoFrameMetadata metadata;
+                if (alvr_report_compositor_start(timestampNs, &metadata)) {
+                    CTX.lastFrameMetadata = metadata;
+                    CTX.hasFrameMetadata = true;
+                }
+                alvr_report_submit(timestampNs, 0);
+            }
+        }
+
+        if (!renderPassthroughToEyeTexture()) {
+            return;
+        }
+        viewsDescs[0].texture = CTX.passthroughTexture;
+        viewsDescs[1].texture = CTX.passthroughTexture;
+    } else if (CTX.streaming) {
         void *streamHardwareBuffer = nullptr;
         uint64_t timestampNs = 0;
 
@@ -1398,6 +2079,7 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
         bool isNewFrame = alvr_get_frame(&timestampNs, &streamHardwareBuffer);
 
         AlvrVideoFrameMetadata metadata;
+        bool haveStreamFrame = false;
         if (isNewFrame) {
             if (ARCORE_START_AFTER_VIDEO && CTX.videoFramesSeen < ARCORE_START_AFTER_VIDEO_FRAMES &&
                 ++CTX.videoFramesSeen >= ARCORE_START_AFTER_VIDEO_FRAMES) {
@@ -1413,53 +2095,53 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
             if (alvr_report_compositor_start(timestampNs, &metadata)) {
                 CTX.lastFrameMetadata = metadata;
                 CTX.hasFrameMetadata = true;
+                haveStreamFrame = true;
             } else if (CTX.hasFrameMetadata) {
                 metadata = CTX.lastFrameMetadata;
-            } else {
-                // No metadata at all yet (first frame) - nothing sensible to reproject against.
-                return;
+                haveStreamFrame = true;
             }
         } else if (CTX.lastStreamBuffer != nullptr && CTX.hasFrameMetadata) {
             // No new frame: show the previous one again, with the metadata that belongs to it.
             streamHardwareBuffer = CTX.lastStreamBuffer;
             timestampNs = CTX.lastStreamTimestampNs;
             metadata = CTX.lastFrameMetadata;
-        } else {
-            // Nothing has been decoded yet.
-            return;
+            haveStreamFrame = true;
         }
 
-        // Current best head-orientation estimate, for reprojecting away the latency between
-        // when the server rendered this frame and now. The Cardboard SDK's own distortion
-        // renderer has no reprojection support of its own; this reprojection_rotation is what
-        // lets v21 do it properly even on this simple client.
-        AlvrPose currentPose = getPose(GetBootTimeNano() + VSYNC_QUEUE_INTERVAL_NS);
+        if (haveStreamFrame) {
+            // Current best head-orientation estimate, for reprojecting away the latency between
+            // when the server rendered this frame and now. The Cardboard SDK's own distortion
+            // renderer has no reprojection support of its own; this reprojection_rotation is what
+            // lets v21 do it properly even on this simple client.
+            AlvrPose currentPose = getPose(GetBootTimeNano() + VSYNC_QUEUE_INTERVAL_NS);
 
-        AlvrStreamViewParams streamViewParams[2] = {};
-        for (int eye = 0; eye < 2; eye++) {
-            streamViewParams[eye].swapchain_index = 0;
-            streamViewParams[eye].reprojection_rotation =
-                alvr_rotation_delta(metadata.view_params[eye].pose.orientation,
-                                     currentPose.orientation);
-            streamViewParams[eye].fov = metadata.view_params[eye].fov;
+            AlvrStreamViewParams streamViewParams[2] = {};
+            for (int eye = 0; eye < 2; eye++) {
+                streamViewParams[eye].swapchain_index = 0;
+                streamViewParams[eye].reprojection_rotation =
+                    alvr_rotation_delta(metadata.view_params[eye].pose.orientation,
+                                        currentPose.orientation);
+                streamViewParams[eye].fov = metadata.view_params[eye].fov;
+            }
+
+            const float(*foveationCenters)[2][2] =
+                metadata.has_foveation_centers ? &metadata.foveation_center_shifts : nullptr;
+
+            ALVR_GL_CALL(alvr_render_stream_opengl(
+                streamHardwareBuffer, streamViewParams, foveationCenters));
+
+            // The statistics are per decoded frame, so only report frames that are new.
+            if (isNewFrame) {
+                alvr_report_submit(timestampNs, 0);
+            }
+
+            viewsDescs[0].texture = CTX.streamTextures[0];
+            viewsDescs[1].texture = CTX.streamTextures[1];
+            renderedStream = true;
         }
+    }
 
-        const float(*foveationCenters)[2][2] =
-            metadata.has_foveation_centers ? &metadata.foveation_center_shifts : nullptr;
-
-        EGLCHK("before alvr_render_stream_opengl()");
-        ALVR_GL_CALL(
-            alvr_render_stream_opengl(streamHardwareBuffer, streamViewParams, foveationCenters));
-        EGLCHK("after alvr_render_stream_opengl()");
-
-        // The statistics are per decoded frame, so only report frames that are new.
-        if (isNewFrame) {
-            alvr_report_submit(timestampNs, 0);
-        }
-
-        viewsDescs[0].texture = CTX.streamTextures[0];
-        viewsDescs[1].texture = CTX.streamTextures[1];
-    } else {
+    if (!passthrough && !renderedStream) {
         AlvrPose pose = getPose(GetBootTimeNano() + VSYNC_QUEUE_INTERVAL_NS);
 
         AlvrLobbyViewParams viewInputs[2] = {};
@@ -1481,14 +2163,11 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
                 (int) glIsTexture(CTX.lobbyTextures[0]),
                 (int) glIsTexture(CTX.lobbyTextures[1]));
         }
-        EGLCHK("before alvr_render_lobby_opengl()");
         ALVR_GL_CALL(alvr_render_lobby_opengl(viewInputs, /*render_background=*/true));
-        EGLCHK("after alvr_render_lobby_opengl()");
 
         viewsDescs[0].texture = CTX.lobbyTextures[0];
         viewsDescs[1].texture = CTX.lobbyTextures[1];
     }
-    EGLCHK("before CardboardDistortionRenderer_renderEyeToDisplay()");
     CardboardDistortionRenderer_renderEyeToDisplay(CTX.distortionRenderer,
                                                    0,
                                                    0,
@@ -1497,7 +2176,42 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
                                                    CTX.screenHeight,
                                                    &viewsDescs[0],
                                                    &viewsDescs[1]);
-    EGLCHK("after CardboardDistortionRenderer_renderEyeToDisplay()");
+
+    // Detect if the OS/driver capped display refresh rate (e.g. MIUI forcing 60 Hz while ARCore
+    // camera is active) below the negotiated high-refresh ALVR rate, so the user gets a clear hint.
+    static uint64_t capWindowStartNs = 0;
+    static int capFrames = 0;
+    static int capLowStreak = 0;
+    const float targetHz = CTX.targetRefreshRate.load();
+    if (CTX.streaming && !passthrough && CTX.arSessionRunning && targetHz > 65.0f &&
+        !CTX.warnedRefreshRateCap.load()) {
+        const uint64_t nowNs = GetBootTimeNano();
+        if (capWindowStartNs == 0) {
+            capWindowStartNs = nowNs;
+            capFrames = 0;
+        }
+        capFrames++;
+        const uint64_t elapsedNs = nowNs - capWindowStartNs;
+        if (elapsedNs >= 1000000000ULL) {
+            const float measuredFps = (float) capFrames / ((float) elapsedNs * 1e-9f);
+            if (measuredFps < targetHz - 15.0f) {
+                if (++capLowStreak >= 3) {
+                    CTX.warnedRefreshRateCap = true;
+                    info("Display capped at %.1f Hz while ALVR target is %.0f Hz (ARCore active)",
+                         measuredFps, targetHz);
+                    notifyJavaRefreshRateCapped(measuredFps, targetHz);
+                }
+            } else {
+                capLowStreak = 0;
+            }
+            capWindowStartNs = nowNs;
+            capFrames = 0;
+        }
+    } else {
+        capWindowStartNs = 0;
+        capFrames = 0;
+        capLowStreak = 0;
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL
