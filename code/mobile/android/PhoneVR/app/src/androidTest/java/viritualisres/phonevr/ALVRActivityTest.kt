@@ -209,6 +209,17 @@ class ALVRActivityTest : PVRInstrumentationBase() {
         onView(withText(R.string.room_peek_toggle)).perform(click())
         sleep(500)
 
+        // Verify flat-screen viewing can be enabled and switch to the right-eye texture.
+        onView(withId(R.id.ui_settings_button)).perform(click())
+        sleep(500)
+        onView(withText(R.string.flat_screen_toggle)).perform(click())
+        onView(withId(R.id.ui_settings_button)).perform(click())
+        sleep(500)
+        onView(withText(R.string.flat_screen_eye_left)).perform(click())
+        onView(withId(R.id.ui_settings_button)).perform(click())
+        sleep(500)
+        onView(withText(R.string.flat_screen_toggle)).perform(click())
+
         lookFrontDown()
         waitForADBTelnetServer() // Wait for ADBTelnetServer to execute rotation
         sleep(1000)

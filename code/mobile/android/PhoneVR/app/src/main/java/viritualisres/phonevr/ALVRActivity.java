@@ -68,6 +68,8 @@ public class ALVRActivity extends AppCompatActivity
     private GLSurfaceView glView;
     private boolean enableARCore;
     private boolean passthroughEnabled;
+    private boolean flatScreenEnabled;
+    private int flatScreenEye;
     private boolean pendingRecordAudioPrompt;
     private boolean cameraPermissionRequested;
     private boolean pendingPassthroughAfterPermission;
@@ -162,9 +164,14 @@ public class ALVRActivity extends AppCompatActivity
                         SettingsActivity.KEY_ARCORE_ENABLED,
                         SettingsActivity.DEFAULT_ARCORE_ENABLED);
         Log.i(TAG, "ARCore enabled in settings: " + enableARCore);
+        SharedPreferences uiSettings = getSharedPreferences("settings", MODE_PRIVATE);
+        flatScreenEnabled = uiSettings.getBoolean("flat_screen_mode", false);
+        flatScreenEye = uiSettings.getInt("flat_screen_eye", 0);
 
         pendingRecordAudioPrompt = !isRecordAudioEnabled();
         initializeNative(width, height, refreshRates, enableARCore);
+        setFlatScreenModeNative(flatScreenEnabled);
+        setFlatScreenEyeNative(flatScreenEye);
         setDisplayRotationNative(getDisplayRotation());
         setStreamFovScaleNative(
                 appSettings.getFloat(
@@ -324,6 +331,18 @@ public class ALVRActivity extends AppCompatActivity
         if (toggleRoomPeek != null) {
             toggleRoomPeek.setChecked(passthroughEnabled);
         }
+        MenuItem toggleFlatScreen = popup.getMenu().findItem(R.id.flat_screen_toggle);
+        if (toggleFlatScreen != null) {
+            toggleFlatScreen.setChecked(flatScreenEnabled);
+        }
+        MenuItem flatScreenEyeItem = popup.getMenu().findItem(R.id.flat_screen_eye);
+        if (flatScreenEyeItem != null) {
+            flatScreenEyeItem.setEnabled(flatScreenEnabled);
+            flatScreenEyeItem.setTitle(
+                    flatScreenEye == 1
+                            ? R.string.flat_screen_eye_right
+                            : R.string.flat_screen_eye_left);
+        }
 
         popup.setOnMenuItemClickListener(this);
         popup.show();
@@ -353,6 +372,27 @@ public class ALVRActivity extends AppCompatActivity
             return true;
         } else if (item.getItemId() == R.id.room_peek_toggle) {
             togglePassthrough();
+            return true;
+        } else if (item.getItemId() == R.id.flat_screen_toggle) {
+            flatScreenEnabled = !flatScreenEnabled;
+            item.setChecked(flatScreenEnabled);
+            getSharedPreferences("settings", MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("flat_screen_mode", flatScreenEnabled)
+                    .apply();
+            setFlatScreenModeNative(flatScreenEnabled);
+            return true;
+        } else if (item.getItemId() == R.id.flat_screen_eye) {
+            flatScreenEye = flatScreenEye == 0 ? 1 : 0;
+            item.setTitle(
+                    flatScreenEye == 1
+                            ? R.string.flat_screen_eye_right
+                            : R.string.flat_screen_eye_left);
+            getSharedPreferences("settings", MODE_PRIVATE)
+                    .edit()
+                    .putInt("flat_screen_eye", flatScreenEye)
+                    .apply();
+            setFlatScreenEyeNative(flatScreenEye);
             return true;
         }
         return false;
@@ -959,6 +999,10 @@ public class ALVRActivity extends AppCompatActivity
     private native boolean enableARCoreNative();
 
     private native void setPassthroughEnabledNative(boolean enabled);
+
+    private native void setFlatScreenModeNative(boolean enabled);
+
+    private native void setFlatScreenEyeNative(int eye);
 
     private native void setDisplayRotationNative(int rotation);
 

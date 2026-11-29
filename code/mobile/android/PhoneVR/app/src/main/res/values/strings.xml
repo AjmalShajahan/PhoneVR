@@ -44,6 +44,9 @@
     <string name="remember_choice">Remember choice</string>
     <string name="max_brightness">Max Brightness</string>
     <string name="room_peek_toggle">Room Peek (Passthrough)</string>
+    <string name="flat_screen_toggle">Flat Screen (No Headset)</string>
+    <string name="flat_screen_eye_left">Flat View Eye: Left</string>
+    <string name="flat_screen_eye_right">Flat View Eye: Right</string>
     <string name="room_peek_on">Room-Peek ON (double-tap or hold Vol- to exit)</string>
     <string name="room_peek_off">Room-Peek OFF</string>
     <string name="room_peek_requires_arcore">Room-Peek requires ARCore. Enable ARCore in PhoneVR Settings.</string>

@@ -14,4 +14,11 @@
         android:id="@+id/room_peek_toggle"
         android:title="@string/room_peek_toggle"
         android:checkable="true"/>
+    <item
+        android:id="@+id/flat_screen_toggle"
+        android:title="@string/flat_screen_toggle"
+        android:checkable="true"/>
+    <item
+        android:id="@+id/flat_screen_eye"
+        android:title="@string/flat_screen_eye_left"/>
 </menu>

@@ -226,6 +226,8 @@ struct NativeContext {
 
     // Camera passthrough ("Room-Peek") state & GL resources (render thread owns GL objects).
     std::atomic<bool> passthroughEnabled{false};
+    std::atomic<bool> flatScreenMode{false};
+    std::atomic<int> flatScreenEye{0};  // 0 = left, 1 = right
     std::atomic<int> displayRotation{1};  // Surface.ROTATION_90 (landscape-left default)
     std::atomic<bool> arHasCameraGeometry{false};
     std::atomic<float> targetRefreshRate{60.0f};
@@ -247,6 +249,12 @@ struct NativeContext {
     GLint passthroughTexMatLoc = -1;
     int passthroughWidth = 0;
     int passthroughHeight = 0;
+    GLuint flatScreenProgram = 0;
+    GLuint flatScreenVbo = 0;
+    GLuint flatScreenVao = 0;
+    GLint flatScreenPosLoc = -1;
+    GLint flatScreenUvLoc = -1;
+    GLint flatScreenTexLoc = -1;
 
     // Pose state written by the render thread (updateARCoreTracking) and read by any thread
     // that calls getPose(), for example the input thread. Guarded by poseMutex.
@@ -692,6 +700,15 @@ static void resetPassthroughGlResources(bool glContextValid) {
         if (CTX.camera2Texture != 0) {
             glDeleteTextures(1, &CTX.camera2Texture);
         }
+        if (CTX.flatScreenProgram != 0) {
+            glDeleteProgram(CTX.flatScreenProgram);
+        }
+        if (CTX.flatScreenVbo != 0) {
+            glDeleteBuffers(1, &CTX.flatScreenVbo);
+        }
+        if (CTX.flatScreenVao != 0) {
+            glDeleteVertexArrays(1, &CTX.flatScreenVao);
+        }
     }
     CTX.passthroughProgram = 0;
     CTX.passthroughFbo = 0;
@@ -700,6 +717,12 @@ static void resetPassthroughGlResources(bool glContextValid) {
     CTX.passthroughVao = 0;
     CTX.camera2Texture = 0;
     CTX.camera2Notified = false;
+    CTX.flatScreenProgram = 0;
+    CTX.flatScreenVbo = 0;
+    CTX.flatScreenVao = 0;
+    CTX.flatScreenPosLoc = -1;
+    CTX.flatScreenUvLoc = -1;
+    CTX.flatScreenTexLoc = -1;
     CTX.passthroughPosLoc = -1;
     CTX.passthroughUvLoc = -1;
     CTX.passthroughTexLoc = -1;
@@ -1020,6 +1043,109 @@ static bool renderPassthroughToEyeTexture() {
     glBindFramebuffer(GL_FRAMEBUFFER, (GLuint) prevFbo);
     drainGlErrors("renderPassthroughToEyeTexture");
     return true;
+}
+
+static bool ensureFlatScreenGlResources() {
+    if (CTX.flatScreenProgram == 0) {
+        static const char *kVert =
+            "#version 300 es\n"
+            "in vec2 aPos;\n"
+            "in vec2 aTexCoord;\n"
+            "out vec2 vTexCoord;\n"
+            "void main() {\n"
+            "    vTexCoord = aTexCoord;\n"
+            "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+            "}\n";
+        static const char *kFrag =
+            "#version 300 es\n"
+            "precision mediump float;\n"
+            "in vec2 vTexCoord;\n"
+            "uniform sampler2D uTexture;\n"
+            "out vec4 fragColor;\n"
+            "void main() {\n"
+            "    fragColor = texture(uTexture, vTexCoord);\n"
+            "}\n";
+        CTX.flatScreenProgram = buildPassthroughProgram(kVert, kFrag);
+        if (CTX.flatScreenProgram == 0) {
+            return false;
+        }
+        CTX.flatScreenPosLoc = glGetAttribLocation(CTX.flatScreenProgram, "aPos");
+        CTX.flatScreenUvLoc = glGetAttribLocation(CTX.flatScreenProgram, "aTexCoord");
+        CTX.flatScreenTexLoc = glGetUniformLocation(CTX.flatScreenProgram, "uTexture");
+    }
+
+    if (CTX.flatScreenVao == 0) {
+        glGenVertexArrays(1, &CTX.flatScreenVao);
+        glGenBuffers(1, &CTX.flatScreenVbo);
+        glBindVertexArray(CTX.flatScreenVao);
+        glBindBuffer(GL_ARRAY_BUFFER, CTX.flatScreenVbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(float) * 16, nullptr, GL_DYNAMIC_DRAW);
+        if (CTX.flatScreenPosLoc >= 0) {
+            glEnableVertexAttribArray((GLuint) CTX.flatScreenPosLoc);
+            glVertexAttribPointer((GLuint) CTX.flatScreenPosLoc, 2, GL_FLOAT, GL_FALSE,
+                                  sizeof(float) * 4, (const void *) 0);
+        }
+        if (CTX.flatScreenUvLoc >= 0) {
+            glEnableVertexAttribArray((GLuint) CTX.flatScreenUvLoc);
+            glVertexAttribPointer((GLuint) CTX.flatScreenUvLoc, 2, GL_FLOAT, GL_FALSE,
+                                  sizeof(float) * 4, (const void *) (sizeof(float) * 2));
+        }
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+    return true;
+}
+
+static void renderFlatScreenTexture(GLuint texture) {
+    if (texture == 0 || !ensureFlatScreenGlResources()) {
+        return;
+    }
+
+    static const float kQuad[16] = {
+        -1.0f, -1.0f, 0.0f, 0.0f,
+         1.0f, -1.0f, 1.0f, 0.0f,
+        -1.0f,  1.0f, 0.0f, 1.0f,
+         1.0f,  1.0f, 1.0f, 1.0f,
+    };
+
+    GLint prevFbo = 0;
+    GLint prevProgram = 0;
+    GLint prevVao = 0;
+    GLint prevArrayBuf = 0;
+    GLint prevViewport[4] = {};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, CTX.screenWidth, CTX.screenHeight);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(CTX.flatScreenProgram);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    if (CTX.flatScreenTexLoc >= 0) {
+        glUniform1i(CTX.flatScreenTexLoc, 0);
+    }
+    glBindVertexArray(CTX.flatScreenVao);
+    glBindBuffer(GL_ARRAY_BUFFER, CTX.flatScreenVbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(kQuad), kQuad);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint) prevArrayBuf);
+    glBindVertexArray((GLuint) prevVao);
+    glUseProgram((GLuint) prevProgram);
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint) prevFbo);
+    drainGlErrors("renderFlatScreenTexture");
 }
 
 // Updates ARCore once per render frame and publishes what getPose() needs: the ARCore position
@@ -1527,6 +1653,22 @@ Java_viritualisres_phonevr_ALVRActivity_setPassthroughEnabledNative(JNIEnv *,
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_viritualisres_phonevr_ALVRActivity_setFlatScreenModeNative(JNIEnv *,
+                                                                jobject,
+                                                                jboolean enabled) {
+    CTX.flatScreenMode = (bool) enabled;
+    info("Flat-screen mode: %s", enabled ? "ON" : "OFF");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_viritualisres_phonevr_ALVRActivity_setFlatScreenEyeNative(JNIEnv *,
+                                                               jobject,
+                                                               jint eye) {
+    CTX.flatScreenEye = eye == 1 ? 1 : 0;
+    info("Flat-screen eye: %s", eye == 1 ? "RIGHT" : "LEFT");
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_viritualisres_phonevr_ALVRActivity_setDisplayRotationNative(JNIEnv *,
                                                                  jobject,
                                                                  jint rotation) {
@@ -1585,6 +1727,8 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_destro
         CTX.arTexture = 0;
     }
     CTX.passthroughEnabled = false;
+    CTX.flatScreenMode = false;
+    CTX.flatScreenEye = 0;
     CTX.arHasCameraGeometry = false;
     resetPassthroughGlResources(false);
 }
@@ -2168,14 +2312,27 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
         viewsDescs[0].texture = CTX.lobbyTextures[0];
         viewsDescs[1].texture = CTX.lobbyTextures[1];
     }
-    CardboardDistortionRenderer_renderEyeToDisplay(CTX.distortionRenderer,
-                                                   0,
-                                                   0,
-                                                   0,
-                                                   CTX.screenWidth,
-                                                   CTX.screenHeight,
-                                                   &viewsDescs[0],
-                                                   &viewsDescs[1]);
+    if (CTX.flatScreenMode.load()) {
+        const int eye = CTX.flatScreenEye.load() == 1 ? 1 : 0;
+        GLuint flatTexture = 0;
+        if (passthrough) {
+            flatTexture = CTX.passthroughTexture;
+        } else if (renderedStream) {
+            flatTexture = CTX.streamTextures[eye];
+        } else {
+            flatTexture = CTX.lobbyTextures[eye];
+        }
+        renderFlatScreenTexture(flatTexture);
+    } else {
+        CardboardDistortionRenderer_renderEyeToDisplay(CTX.distortionRenderer,
+                                                       0,
+                                                       0,
+                                                       0,
+                                                       CTX.screenWidth,
+                                                       CTX.screenHeight,
+                                                       &viewsDescs[0],
+                                                       &viewsDescs[1]);
+    }
 
     // Detect if the OS/driver capped display refresh rate (e.g. MIUI forcing 60 Hz while ARCore
     // camera is active) below the negotiated high-refresh ALVR rate, so the user gets a clear hint.
